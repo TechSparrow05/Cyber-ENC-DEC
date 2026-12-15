@@ -1,7 +1,15 @@
 {
   "rewrites": [
     {
-      "source": "/((?!api/).*)",
+      "source": "/api/:path*",
+      "destination": "https://cyber-enc-dec-gateway.onrender.com/api/:path*"
+    },
+    {
+      "source": "/client-api/:path*",
+      "destination": "https://cyber-enc-dec-gateway.onrender.com/client-api/:path*"
+    },
+    {
+      "source": "/((?!api/|client-api/).*)",
       "destination": "/index.html"
     }
   ]
