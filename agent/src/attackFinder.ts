@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { appendAgentLog } from './daemon';
 import type { TickMetrics } from './monitor';
 
 export type AttackPhase =
@@ -17,8 +18,8 @@ export interface AttackAlertPayload {
 
 const SENSITIVE_RE =
   /(^\.env(\..+)?$|\.(pem|key|p12|pfx)$|id_rsa|credentials\.json)/i;
-const SUSPICIOUS_EXEC_RE = /\.(ps1|bat|vbs|exe|sh)$/i;
-const RANSOMWARE_EXT_RE = /\.(locked|enc|crypt)$/i;
+const SUSPICIOUS_EXTS = new Set(['.ps1', '.bat', '.vbs', '.exe', '.sh']);
+const RANSOMWARE_EXTS = new Set(['.locked', '.enc', '.crypt']);
 
 export class AttackFinder {
   private dedupeMap = new Map<string, number>();
@@ -49,8 +50,12 @@ export class AttackFinder {
 
   private async dispatchAlert(payload: AttackAlertPayload): Promise<void> {
     this.onAlert?.(payload);
+    appendAgentLog(
+      'ATTACK',
+      `${payload.attackPhase} (${payload.severity}): ${payload.summary}`
+    );
     try {
-      await fetch(`${this.serverUrl}/api/agent/attack-alert`, {
+      const res = await fetch(`${this.serverUrl}/api/agent/attack-alert`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -58,8 +63,23 @@ export class AttackFinder {
         },
         body: JSON.stringify(payload),
       });
-    } catch {
-      // Ignore network drop during alert dispatch
+      if (!res.ok) {
+        const bodyText = await res.text().catch(() => '');
+        appendAgentLog(
+          'ERROR',
+          `POST /api/agent/attack-alert failed HTTP ${res.status}: ${bodyText}`
+        );
+      } else {
+        appendAgentLog(
+          'ALERT_SENT',
+          `POST /api/agent/attack-alert -> HTTP ${res.status} (${payload.attackPhase})`
+        );
+      }
+    } catch (err) {
+      appendAgentLog(
+        'ERROR',
+        `POST /api/agent/attack-alert network error: ${err instanceof Error ? err.message : String(err)}`
+      );
     }
   }
 
@@ -95,7 +115,11 @@ export class AttackFinder {
     baselineSha256?: string;
   }): void {
     const now = Date.now();
-    const fileName = path.basename(params.relativePath);
+    const normalizedRel = params.relativePath.replace(/\\/g, '/');
+    const fileName = path.posix.basename(normalizedRel).toLowerCase();
+    const ext = path.posix.extname(fileName).toLowerCase();
+    const isRansomExt = RANSOMWARE_EXTS.has(ext);
+    const isSuspiciousExec = SUSPICIOUS_EXTS.has(ext);
 
     // Sliding 3-second window for RANSOMWARE_BURST (>= 5 events)
     this.recentFileEvents = this.recentFileEvents.filter(
@@ -104,18 +128,18 @@ export class AttackFinder {
     this.recentFileEvents.push(now);
 
     if (
-      (this.recentFileEvents.length >= 5 ||
-        RANSOMWARE_EXT_RE.test(fileName)) &&
-      this.shouldEmit(`RANSOMWARE_BURST:${RANSOMWARE_EXT_RE.test(fileName) ? fileName : 'burst'}`)
+      (this.recentFileEvents.length >= 5 || isRansomExt) &&
+      this.shouldEmit(`RANSOMWARE_BURST:${isRansomExt ? normalizedRel : 'burst'}`)
     ) {
       void this.dispatchAlert({
         attackPhase: 'RANSOMWARE_BURST',
         severity: 'ISOLATED',
-        summary: RANSOMWARE_EXT_RE.test(fileName)
-          ? `Ransomware extension detected: ${params.relativePath}`
+        summary: isRansomExt
+          ? `Ransomware extension detected: ${normalizedRel}`
           : `Rapid file encryption/burst (${this.recentFileEvents.length} ops in 3s)`,
         evidence: {
-          relativePath: params.relativePath,
+          relativePath: normalizedRel,
+          fileName,
           opsIn3s: this.recentFileEvents.length,
           eventType: params.eventType,
         },
@@ -127,14 +151,14 @@ export class AttackFinder {
     if (
       params.eventType !== 'unlink' &&
       SENSITIVE_RE.test(fileName) &&
-      this.shouldEmit(`RECON_EXPOSURE:${params.relativePath}`)
+      this.shouldEmit(`RECON_EXPOSURE:${normalizedRel}`)
     ) {
       void this.dispatchAlert({
         attackPhase: 'RECON_EXPOSURE',
         severity: 'WARN',
-        summary: `Sensitive credential/key file exposed: ${params.relativePath}`,
+        summary: `Sensitive credential/key file exposed: ${normalizedRel}`,
         evidence: {
-          relativePath: params.relativePath,
+          relativePath: normalizedRel,
           fileName,
         },
         detectedAt: new Date().toISOString(),
@@ -147,20 +171,21 @@ export class AttackFinder {
       Boolean(params.sha256) &&
       params.baselineSha256 !== params.sha256;
     const suspiciousDrop =
-      params.eventType === 'add' && SUSPICIOUS_EXEC_RE.test(fileName);
+      params.eventType === 'add' && isSuspiciousExec;
 
     if (
       (hashMismatch || suspiciousDrop) &&
-      this.shouldEmit(`TAMPER_EXECUTION:${params.relativePath}`)
+      this.shouldEmit(`TAMPER_EXECUTION:${normalizedRel}`)
     ) {
       void this.dispatchAlert({
         attackPhase: 'TAMPER_EXECUTION',
         severity: 'ISOLATED',
         summary: hashMismatch
-          ? `File hash tamper detected: ${params.relativePath}`
-          : `Suspicious executable/script dropped: ${params.relativePath}`,
+          ? `File hash tamper detected: ${normalizedRel}`
+          : `Suspicious executable/script dropped: ${normalizedRel}`,
         evidence: {
-          relativePath: params.relativePath,
+          relativePath: normalizedRel,
+          fileName,
           hashMismatch,
           suspiciousDrop,
           sha256: params.sha256,

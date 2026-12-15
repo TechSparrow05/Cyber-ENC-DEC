@@ -16,6 +16,8 @@ export function HeroSection({
           {/* Status Pill */}
           <div
             id="hero-status-pill"
+            data-testid="security-status-box"
+            data-security-state={simulateThreat ? 'ISOLATED' : 'SECURE'}
             className={`hero-reveal mb-7 inline-flex items-center gap-2 rounded-full border bg-carbon/90 px-3 py-1 transition-colors ${
               simulateThreat ? 'border-crimsonAlert/40' : 'border-hairline'
             }`}

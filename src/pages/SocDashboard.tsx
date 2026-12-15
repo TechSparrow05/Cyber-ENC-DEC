@@ -111,6 +111,60 @@ const PHASE_FILTERS = [
   'NETWORK_INTRUSION',
 ] as const;
 
+type MediaCategory = 'image' | 'audio' | 'video' | 'text' | 'other';
+
+function getMediaCategory(fileName: string): MediaCategory {
+  const ext = fileName.split('.').pop()?.toLowerCase() || '';
+  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico'].includes(ext)) {
+    return 'image';
+  }
+  if (['mp3', 'wav', 'ogg', 'm4a', 'flac', 'aac'].includes(ext)) {
+    return 'audio';
+  }
+  if (['mp4', 'webm', 'mov'].includes(ext)) {
+    return 'video';
+  }
+  if (
+    [
+      'txt',
+      'md',
+      'json',
+      'ts',
+      'tsx',
+      'js',
+      'jsx',
+      'css',
+      'html',
+      'xml',
+      'csv',
+      'log',
+      'yml',
+      'yaml',
+      'sql',
+      'py',
+      'sh',
+      'ps1',
+    ].includes(ext)
+  ) {
+    return 'text';
+  }
+  return 'other';
+}
+
+function formatLoggedTime(iso?: string | null): string {
+  if (!iso) return '--';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '--';
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true,
+  });
+}
+
 function getPhaseBadgeClass(phase: string): string {
   switch (phase) {
     case 'RANSOMWARE_BURST':
@@ -140,6 +194,9 @@ export function SocDashboard() {
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [lastSynced, setLastSynced] = useState('--:--:--');
   const [attackLogs, setAttackLogs] = useState<AttackLogRow[]>([]);
+  const [liveAttackNodes, setLiveAttackNodes] = useState<Record<string, string>>(
+    {}
+  );
   const [quarantines, setQuarantines] = useState<QuarantineRow[]>([]);
   const [audits, setAudits] = useState<AuditRow[]>([]);
   const [reports, setReports] = useState<ReportDispatchRow[]>([]);
@@ -158,7 +215,16 @@ export function SocDashboard() {
   const [nodeFiles, setNodeFiles] = useState<EndpointFileRow[]>([]);
   const [fileSearch, setFileSearch] = useState('');
   const [fileStatusFilter, setFileStatusFilter] = useState('ALL');
+  const [fileTypeFilter, setFileTypeFilter] = useState<'ALL' | MediaCategory>('ALL');
   const [copiedHashId, setCopiedHashId] = useState<string | null>(null);
+  const [previewState, setPreviewState] = useState<{
+    file: EndpointFileRow;
+    category: MediaCategory;
+    objectUrl?: string;
+    textContent?: string;
+    error?: string;
+    loading: boolean;
+  } | null>(null);
 
   // Enroll modal state
   const [enrollOpen, setEnrollOpen] = useState(false);
@@ -354,17 +420,86 @@ export function SocDashboard() {
       }
     });
 
-    sse.addEventListener('attack_phase', () => {
-      if (active) loadAll();
+    sse.addEventListener('attack_phase', (e) => {
+      if (!active) return;
+      try {
+        const evt = JSON.parse((e as MessageEvent).data) as {
+          id?: string;
+          level?: string;
+          stage?: string;
+          ip?: string;
+          detail?: string;
+          riskScore?: number;
+          attackPhase?: string | null;
+          nodeId?: string | null;
+          nodeLabel?: string | null;
+          evidence?: Record<string, unknown> | null;
+          timestamp?: string;
+        };
+        const phase = evt.attackPhase || 'TAMPER_EXECUTION';
+        const newRow: AttackLogRow = {
+          id: evt.id || `sse-${Date.now()}`,
+          event_id: evt.id || `sse-${Date.now()}`,
+          level: evt.level || 'ISOLATED',
+          stage: evt.stage || `PHASE_${phase}`,
+          client_ip: evt.ip || '--',
+          detail: evt.detail || `Attack phase ${phase} detected`,
+          risk_score: evt.riskScore ?? 100,
+          attack_phase: phase,
+          node_id: evt.nodeId ?? null,
+          node_label: evt.nodeLabel ?? null,
+          evidence: evt.evidence ?? null,
+          created_at: evt.timestamp || new Date().toISOString(),
+        };
+
+        setAttackLogs((prev) => {
+          const exists = prev.some(
+            (l) =>
+              String(l.id) === String(newRow.id) ||
+              (l.event_id && l.event_id === newRow.event_id)
+          );
+          if (exists) return prev;
+          if (phaseFilter !== 'ALL' && phaseFilter !== phase) return prev;
+          return [newRow, ...prev].slice(0, 100);
+        });
+
+        if (evt.nodeId) {
+          setLiveAttackNodes((prev) => ({
+            ...prev,
+            [evt.nodeId!]: phase,
+          }));
+        }
+
+        pushToast(
+          evt.level === 'ISOLATED' ? 'crimson' : 'amber',
+          `[${phase}] ${evt.nodeLabel ? `${evt.nodeLabel}: ` : ''}${newRow.detail}`
+        );
+      } catch {
+        // Ignore malformed SSE payload
+      }
+      loadAll();
     });
 
     sse.addEventListener('log_removed', (e) => {
       if (!active) return;
       try {
         const { id } = JSON.parse((e as MessageEvent).data) as { id: string };
-        setAttackLogs((prev) =>
-          prev.filter((l) => String(l.id) !== id && l.event_id !== id)
-        );
+        setAttackLogs((prev) => {
+          const next = prev.filter(
+            (l) => String(l.id) !== id && l.event_id !== id
+          );
+          const activeNodeIds = new Set(
+            next.map((l) => l.node_id).filter(Boolean) as string[]
+          );
+          setLiveAttackNodes((curr) => {
+            const updated: Record<string, string> = {};
+            for (const [nid, ph] of Object.entries(curr)) {
+              if (activeNodeIds.has(nid)) updated[nid] = ph;
+            }
+            return updated;
+          });
+          return next;
+        });
       } catch {
         // Ignore
       }
@@ -549,6 +684,67 @@ export function SocDashboard() {
     }
   };
 
+  const closePreview = () => {
+    if (previewState?.objectUrl) {
+      URL.revokeObjectURL(previewState.objectUrl);
+    }
+    setPreviewState(null);
+  };
+
+  const handleViewFimFile = async (nodeId: string, file: EndpointFileRow) => {
+    if (!session?.access_token) return;
+    const category = getMediaCategory(file.file_name);
+    setPreviewState({ file, category, loading: true });
+
+    try {
+      const res = await fetch(
+        `/api/soc/nodes/${encodeURIComponent(nodeId)}/files/${encodeURIComponent(file.id)}/preview`,
+        {
+          headers: { Authorization: `Bearer ${session.access_token}` },
+        }
+      );
+
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as {
+          error?: string;
+        };
+        setPreviewState({
+          file,
+          category,
+          loading: false,
+          error: errBody.error || `Unable to preview file (HTTP ${res.status}).`,
+        });
+        return;
+      }
+
+      if (category === 'text') {
+        const rawText = await res.text();
+        setPreviewState({
+          file,
+          category,
+          loading: false,
+          textContent: rawText.slice(0, 500_000),
+        });
+      } else {
+        const blob = await res.blob();
+        const objectUrl = URL.createObjectURL(blob);
+        setPreviewState({
+          file,
+          category,
+          loading: false,
+          objectUrl,
+        });
+      }
+    } catch {
+      setPreviewState({
+        file,
+        category,
+        loading: false,
+        error: 'Network error while fetching file preview.',
+      });
+    }
+  };
+
   const handleRemoveAttackLog = async (logId: string) => {
     if (!session?.access_token) return;
     const res = await fetch(
@@ -705,7 +901,81 @@ export function SocDashboard() {
             </div>
           </div>
         </div>
-      </main>
+        {/* FIM Media & Text Preview Modal */}
+      {previewState && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          onClick={closePreview}
+        >
+          <div
+            className="w-full max-w-3xl rounded-xl border border-hairline bg-carbon p-5 shadow-2xl sm:p-6"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-4 flex items-start justify-between gap-4 border-b border-hairline pb-3">
+              <div className="min-w-0 font-mono">
+                <div className="text-[10px] tracking-widest text-emeraldSignal uppercase">
+                  FIM MEDIA &amp; TEXT VIEWER // {previewState.category}
+                </div>
+                <h3 className="mt-1 truncate text-sm font-bold text-white">
+                  {previewState.file.relative_path}
+                </h3>
+                <div className="mt-1 truncate text-[10px] text-zinc-500">
+                  {previewState.file.size_bytes}B · SHA256:{' '}
+                  {previewState.file.sha256}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={closePreview}
+                className="shrink-0 cursor-pointer rounded border border-hairline bg-obsidian px-3 py-1 font-mono text-xs text-zinc-300 hover:text-white"
+              >
+                CLOSE
+              </button>
+            </div>
+
+            {previewState.loading ? (
+              <div className="py-12 text-center font-mono text-xs text-zinc-400">
+                Decrypting &amp; streaming preview...
+              </div>
+            ) : previewState.error ? (
+              <div className="rounded-lg border border-crimsonAlert/40 bg-crimsonAlert/10 p-4 font-mono text-xs text-crimsonAlert">
+                {previewState.error}
+              </div>
+            ) : previewState.category === 'image' && previewState.objectUrl ? (
+              <div className="flex justify-center rounded-lg border border-hairline bg-obsidian p-3">
+                <img
+                  src={previewState.objectUrl}
+                  alt={previewState.file.file_name}
+                  className="max-h-[65vh] rounded object-contain"
+                />
+              </div>
+            ) : previewState.category === 'video' && previewState.objectUrl ? (
+              <video
+                src={previewState.objectUrl}
+                controls
+                autoPlay
+                className="max-h-[65vh] w-full rounded-lg border border-hairline bg-black"
+              />
+            ) : previewState.category === 'audio' && previewState.objectUrl ? (
+              <div className="rounded-lg border border-hairline bg-obsidian p-6">
+                <audio
+                  src={previewState.objectUrl}
+                  controls
+                  autoPlay
+                  className="w-full"
+                />
+              </div>
+            ) : previewState.category === 'text' ? (
+              <pre className="max-h-[65vh] overflow-auto rounded-lg border border-hairline bg-obsidian p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap text-zinc-200">
+                {previewState.textContent}
+              </pre>
+            ) : null}
+          </div>
+        </div>
+      )}
+    </main>
     );
   }
 
@@ -713,10 +983,12 @@ export function SocDashboard() {
   const filteredFiles = nodeFiles.filter((f) => {
     const matchesStatus =
       fileStatusFilter === 'ALL' || f.integrity_status === fileStatusFilter;
+    const matchesType =
+      fileTypeFilter === 'ALL' || getMediaCategory(f.file_name) === fileTypeFilter;
     const matchesSearch =
       !fileSearch.trim() ||
       f.relative_path.toLowerCase().includes(fileSearch.toLowerCase());
-    return matchesStatus && matchesSearch;
+    return matchesStatus && matchesType && matchesSearch;
   });
 
   return (
@@ -911,6 +1183,7 @@ export function SocDashboard() {
             <table className="w-full text-left font-mono text-xs">
               <thead className="border-b border-hairline text-[10px] text-zinc-500 uppercase">
                 <tr>
+                  <th className="px-4 py-3">Logged At</th>
                   <th className="px-4 py-3">Attack Phase</th>
                   <th className="px-4 py-3">Severity</th>
                   <th className="px-4 py-3">Source / Node</th>
@@ -922,7 +1195,7 @@ export function SocDashboard() {
                 {attackLogs.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={5}
+                      colSpan={6}
                       className="px-4 py-8 text-center text-zinc-500"
                     >
                       No attack-phase events recorded. Healthy 1s ticks are
@@ -938,6 +1211,12 @@ export function SocDashboard() {
                     return (
                       <Fragment key={rowId}>
                         <tr>
+                          <td
+                            className="whitespace-nowrap px-4 py-3 text-[11px] text-zinc-400"
+                            title={log.created_at}
+                          >
+                            {formatLoggedTime(log.created_at)}
+                          </td>
                           <td className="px-4 py-3">
                             <span
                               className={`rounded border px-2 py-0.5 text-[10px] font-semibold ${getPhaseBadgeClass(phaseName)}`}
@@ -987,7 +1266,7 @@ export function SocDashboard() {
                         </tr>
                         {isExpanded && log.evidence && (
                           <tr className="bg-obsidian/80">
-                            <td colSpan={5} className="px-4 py-3">
+                            <td colSpan={6} className="px-4 py-3">
                               <pre className="overflow-x-auto text-[11px] text-zinc-300">
                                 {JSON.stringify(log.evidence, null, 2)}
                               </pre>
@@ -1027,6 +1306,11 @@ export function SocDashboard() {
 
                 const isSelected = selectedNodeId === node.id;
                 const alerts = node.modifiedFiles + node.sensitiveFiles;
+                const hasLiveAttack =
+                  alerts > 0 ||
+                  node.status === 'REVOKED' ||
+                  Boolean(liveAttackNodes[node.id]) ||
+                  attackLogs.some((l) => l.node_id === node.id);
                 const live = node.liveTelemetry;
                 const cpuSeries = cpuHistory[node.id] || [live?.cpuPct ?? 12];
                 const sparkPts = cpuSeries
@@ -1039,12 +1323,18 @@ export function SocDashboard() {
                 return (
                   <div
                     key={node.id}
+                    data-testid="endpoint-node-card"
+                    data-threat-state={hasLiveAttack ? 'ATTACK' : 'LIVE'}
                     onClick={() => {
                       setSelectedNodeId(node.id);
                       void fetchNodeFiles(node.id);
                     }}
                     className={`editorial-card cursor-pointer rounded-xl p-5 transition-colors ${
-                      isSelected ? 'border-white/35' : ''
+                      hasLiveAttack
+                        ? 'border-crimsonAlert/55 bg-crimsonAlert/[0.04]'
+                        : isSelected
+                          ? 'border-white/35'
+                          : ''
                     }`}
                   >
                     <div className="relative z-10 space-y-3 font-mono text-xs">
@@ -1054,12 +1344,18 @@ export function SocDashboard() {
                             <span className="text-sm font-bold text-white">
                               {node.label}
                             </span>
-                            {node.status === 'ONLINE' && (
-                              <span className="inline-flex items-center gap-1 rounded border border-emeraldSignal/30 bg-emeraldSignal/10 px-1.5 py-0.5 text-[9px] text-emeraldSignal">
-                                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emeraldSignal" />
-                                LIVE • 1s
-                              </span>
-                            )}
+                            {node.status === 'ONLINE' &&
+                              (hasLiveAttack ? (
+                                <span className="inline-flex items-center gap-1 rounded border border-crimsonAlert/45 bg-crimsonAlert/15 px-1.5 py-0.5 text-[9px] font-semibold text-crimsonAlert">
+                                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-crimsonAlert" />
+                                  ATTACK DETECTED
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 rounded border border-emeraldSignal/30 bg-emeraldSignal/10 px-1.5 py-0.5 text-[9px] text-emeraldSignal">
+                                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emeraldSignal" />
+                                  LIVE • 1s
+                                </span>
+                              ))}
                           </div>
                           <div className="text-[11px] text-zinc-400">
                             {node.hostname || 'Awaiting registration'} •{' '}
@@ -1210,6 +1506,19 @@ export function SocDashboard() {
                     className="rounded border border-hairline bg-obsidian px-2.5 py-1 font-mono text-xs text-white focus:outline-none"
                   />
                   <select
+                    value={fileTypeFilter}
+                    onChange={(e) =>
+                      setFileTypeFilter(e.target.value as 'ALL' | MediaCategory)
+                    }
+                    className="rounded border border-hairline bg-obsidian px-2.5 py-1 font-mono text-xs text-white"
+                  >
+                    <option value="ALL">ALL MEDIA</option>
+                    <option value="image">IMAGE</option>
+                    <option value="text">TEXT / CODE</option>
+                    <option value="audio">AUDIO</option>
+                    <option value="video">VIDEO</option>
+                  </select>
+                  <select
                     value={fileStatusFilter}
                     onChange={(e) => setFileStatusFilter(e.target.value)}
                     className="rounded border border-hairline bg-obsidian px-2.5 py-1 font-mono text-xs text-white"
@@ -1231,6 +1540,7 @@ export function SocDashboard() {
                       <th className="px-4 py-3">SHA-256</th>
                       <th className="px-4 py-3">Status</th>
                       <th className="px-4 py-3">Risk Flag</th>
+                      <th className="px-4 py-3">Logged At</th>
                       <th className="px-4 py-3">Action</th>
                     </tr>
                   </thead>
@@ -1276,16 +1586,36 @@ export function SocDashboard() {
                         <td className="px-4 py-3 text-zinc-400">
                           {f.risk_flag || '--'}
                         </td>
+                        <td
+                          className="whitespace-nowrap px-4 py-3 text-[11px] text-zinc-400"
+                          title={f.updated_at}
+                        >
+                          {formatLoggedTime(f.updated_at)}
+                        </td>
                         <td className="px-4 py-3">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void handleRemoveFimFile(selectedNodeId, f.id)
-                            }
-                            className="cursor-pointer rounded border border-crimsonAlert/40 bg-crimsonAlert/10 px-2 py-1 text-[10px] text-crimsonAlert hover:bg-crimsonAlert/20"
-                          >
-                            Remove
-                          </button>
+                          <div className="flex items-center gap-2">
+                            {getMediaCategory(f.file_name) !== 'other' &&
+                              f.integrity_status !== 'SENSITIVE_EXPOSED' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleViewFimFile(selectedNodeId, f)
+                                  }
+                                  className="cursor-pointer rounded border border-emeraldSignal/40 bg-emeraldSignal/10 px-2 py-1 text-[10px] text-emeraldSignal hover:bg-emeraldSignal/20"
+                                >
+                                  View
+                                </button>
+                              )}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleRemoveFimFile(selectedNodeId, f.id)
+                              }
+                              className="cursor-pointer rounded border border-crimsonAlert/40 bg-crimsonAlert/10 px-2 py-1 text-[10px] text-crimsonAlert hover:bg-crimsonAlert/20"
+                            >
+                              Remove
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -1365,6 +1695,7 @@ export function SocDashboard() {
                   <th className="px-4 py-3">Scope / Filter</th>
                   <th className="px-4 py-3">Events</th>
                   <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3">Logged / Sent At</th>
                   <th className="px-4 py-3">Actions</th>
                 </tr>
               </thead>
@@ -1372,7 +1703,7 @@ export function SocDashboard() {
                 {reports.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={6}
+                      colSpan={7}
                       className="px-4 py-8 text-center text-zinc-500"
                     >
                       No report requests or dispatches yet.
@@ -1401,6 +1732,12 @@ export function SocDashboard() {
                         }`}
                       >
                         {r.status}
+                      </td>
+                      <td
+                        className="whitespace-nowrap px-4 py-3 text-[11px] text-zinc-400"
+                        title={r.sent_at || r.created_at}
+                      >
+                        {formatLoggedTime(r.sent_at || r.created_at)}
                       </td>
                       <td className="px-4 py-3">
                         <div className="flex items-center gap-2">
@@ -1492,6 +1829,7 @@ export function SocDashboard() {
                 <th className="px-4 py-3">Reference</th>
                 <th className="px-4 py-3">Organization</th>
                 <th className="px-4 py-3">Contact</th>
+                <th className="px-4 py-3">Logged At</th>
                 <th className="px-4 py-3">Status</th>
               </tr>
             </thead>
@@ -1504,6 +1842,12 @@ export function SocDashboard() {
                   <td className="px-4 py-3 text-white">{a.organization}</td>
                   <td className="px-4 py-3 text-zinc-400">
                     {a.full_name} ({a.email})
+                  </td>
+                  <td
+                    className="whitespace-nowrap px-4 py-3 text-[11px] text-zinc-400"
+                    title={a.created_at}
+                  >
+                    {formatLoggedTime(a.created_at)}
                   </td>
                   <td className="px-4 py-3">
                     <select
@@ -1690,6 +2034,80 @@ export function SocDashboard() {
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+      {/* FIM Media & Text Preview Modal */}
+      {previewState && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          onClick={closePreview}
+        >
+          <div
+            className="w-full max-w-3xl rounded-xl border border-hairline bg-carbon p-5 shadow-2xl sm:p-6"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-4 flex items-start justify-between gap-4 border-b border-hairline pb-3">
+              <div className="min-w-0 font-mono">
+                <div className="text-[10px] tracking-widest text-emeraldSignal uppercase">
+                  FIM MEDIA &amp; TEXT VIEWER // {previewState.category}
+                </div>
+                <h3 className="mt-1 truncate text-sm font-bold text-white">
+                  {previewState.file.relative_path}
+                </h3>
+                <div className="mt-1 truncate text-[10px] text-zinc-500">
+                  {previewState.file.size_bytes}B · SHA256:{' '}
+                  {previewState.file.sha256}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={closePreview}
+                className="shrink-0 cursor-pointer rounded border border-hairline bg-obsidian px-3 py-1 font-mono text-xs text-zinc-300 hover:text-white"
+              >
+                CLOSE
+              </button>
+            </div>
+
+            {previewState.loading ? (
+              <div className="py-12 text-center font-mono text-xs text-zinc-400">
+                Decrypting &amp; streaming preview...
+              </div>
+            ) : previewState.error ? (
+              <div className="rounded-lg border border-crimsonAlert/40 bg-crimsonAlert/10 p-4 font-mono text-xs text-crimsonAlert">
+                {previewState.error}
+              </div>
+            ) : previewState.category === 'image' && previewState.objectUrl ? (
+              <div className="flex justify-center rounded-lg border border-hairline bg-obsidian p-3">
+                <img
+                  src={previewState.objectUrl}
+                  alt={previewState.file.file_name}
+                  className="max-h-[65vh] rounded object-contain"
+                />
+              </div>
+            ) : previewState.category === 'video' && previewState.objectUrl ? (
+              <video
+                src={previewState.objectUrl}
+                controls
+                autoPlay
+                className="max-h-[65vh] w-full rounded-lg border border-hairline bg-black"
+              />
+            ) : previewState.category === 'audio' && previewState.objectUrl ? (
+              <div className="rounded-lg border border-hairline bg-obsidian p-6">
+                <audio
+                  src={previewState.objectUrl}
+                  controls
+                  autoPlay
+                  className="w-full"
+                />
+              </div>
+            ) : previewState.category === 'text' ? (
+              <pre className="max-h-[65vh] overflow-auto rounded-lg border border-hairline bg-obsidian p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap text-zinc-200">
+                {previewState.textContent}
+              </pre>
+            ) : null}
           </div>
         </div>
       )}

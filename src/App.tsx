@@ -24,6 +24,7 @@ import { StageIndicator } from './components/StageIndicator';
 import { Telemetry } from './components/Telemetry';
 import { ThreatToast } from './components/ThreatToast';
 import { useSecurityTelemetry } from './hooks/useSecurityTelemetry';
+import { supabase } from './lib/supabase';
 import { BurnSecretPage } from './pages/BurnSecretPage';
 import { SocDashboard } from './pages/SocDashboard';
 import { StatusPage } from './pages/StatusPage';
@@ -56,6 +57,7 @@ export function App() {
   const [attackLabOpen, setAttackLabOpen] = useState(false);
   const [manualThreat, setManualThreat] = useState(false);
   const [activeStageIdx, setActiveStageIdx] = useState(0);
+  const [isSocAdmin, setIsSocAdmin] = useState(false);
 
   const {
     gatewayStatus,
@@ -78,6 +80,39 @@ export function App() {
   const lenisRef = useRef<Lenis | null>(null);
   const progressBarRef = useRef<HTMLDivElement>(null);
   const hudTextRef = useRef<HTMLSpanElement | null>(null);
+
+  useEffect(() => {
+    if (!supabase) {
+      return;
+    }
+
+    supabase.auth.getSession().then(({ data }) => {
+      setIsSocAdmin(Boolean(data.session));
+    });
+
+    const { data: authListener } = supabase.auth.onAuthStateChange(
+      (_event, session) => {
+        setIsSocAdmin(Boolean(session));
+      }
+    );
+
+    return () => {
+      authListener.subscription.unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleContextMenu = (e: MouseEvent) => {
+      if (!isSocAdmin) {
+        e.preventDefault();
+      }
+    };
+
+    window.addEventListener('contextmenu', handleContextMenu);
+    return () => {
+      window.removeEventListener('contextmenu', handleContextMenu);
+    };
+  }, [isSocAdmin]);
 
   useEffect(() => {
     runtimeRef.current.threatMode = simulateThreat;

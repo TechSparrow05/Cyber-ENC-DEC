@@ -6,6 +6,7 @@ import helmet from 'helmet';
 import { decryptPayload, encryptPayload, mintTestJwt, signHmacSha256, verifyHmacSha256 } from './cryptoEngine.js';
 import { createEndpointsRouter } from './endpoints.js';
 import {
+  getMailerMode,
   sendAdminAuditNotification,
   sendAuditReceipt,
   sendSecurityLogReport,
@@ -105,6 +106,7 @@ app.get('/api/health', async (_req: Request, res: Response) => {
     jwks: isJwksConfigured() ? 'ENABLED' : 'DISABLED',
     stateStore: getStoreMode(),
     proxyShield: getProxyShieldMode(),
+    mailerMode: getMailerMode(),
     quarantineCount: await getQuarantineCount(),
     uptimeSeconds: Math.floor(process.uptime()),
   });
@@ -608,6 +610,36 @@ app.get(
 // =========================================================================
 
 async function queryAttackPhaseLogs(phase?: string, nodeId?: string) {
+  const memRows = [...recentTelemetry]
+    .reverse()
+    .filter((e) => {
+      const isAttack =
+        Boolean(e.attackPhase) || e.level === 'WARN' || e.level === 'ISOLATED';
+      if (!isAttack) return false;
+      if (phase && phase !== 'ALL') {
+        const effPhase = e.attackPhase || e.vector || '';
+        if (effPhase !== phase) return false;
+      }
+      if (nodeId && nodeId !== 'ALL' && e.nodeId !== nodeId) return false;
+      return true;
+    })
+    .map((e) => ({
+      id: e.id,
+      event_id: e.id,
+      level: e.level,
+      stage: e.stage,
+      client_ip: e.ip,
+      detail: e.detail,
+      risk_score: e.riskScore,
+      attack_phase:
+        e.attackPhase ||
+        (e.vector !== 'NONE' ? e.vector : 'NETWORK_INTRUSION'),
+      node_id: e.nodeId ?? null,
+      node_label: e.nodeLabel ?? null,
+      evidence: e.evidence ?? null,
+      created_at: e.timestamp,
+    }));
+
   if (supabaseAdmin) {
     try {
       let query = supabaseAdmin
@@ -626,41 +658,26 @@ async function queryAttackPhaseLogs(phase?: string, nodeId?: string) {
 
       const { data, error } = await query;
       if (!error && Array.isArray(data)) {
-        return data;
+        const seen = new Set(
+          data.map((row) => String(row.event_id || row.id))
+        );
+        const merged = [...data];
+        for (const m of memRows) {
+          if (!seen.has(String(m.event_id || m.id))) {
+            merged.push(m);
+          }
+        }
+        merged.sort((a, b) =>
+          String(b.created_at || '').localeCompare(String(a.created_at || ''))
+        );
+        return merged.slice(0, 100);
       }
     } catch {
-      // Fallback
+      // Fallback to memRows below
     }
   }
 
-  return [...recentTelemetry]
-    .reverse()
-    .filter((e) => {
-      const isAttack =
-        Boolean(e.attackPhase) || e.level === 'WARN' || e.level === 'ISOLATED';
-      if (!isAttack) return false;
-      if (phase && phase !== 'ALL') {
-        const effPhase = e.attackPhase || e.vector || '';
-        if (effPhase !== phase) return false;
-      }
-      if (nodeId && nodeId !== 'ALL' && e.nodeId !== nodeId) return false;
-      return true;
-    })
-    .slice(0, 100)
-    .map((e) => ({
-      id: e.id,
-      event_id: e.id,
-      level: e.level,
-      stage: e.stage,
-      client_ip: e.ip,
-      detail: e.detail,
-      risk_score: e.riskScore,
-      attack_phase: e.attackPhase || (e.vector !== 'NONE' ? e.vector : 'NETWORK_INTRUSION'),
-      node_id: e.nodeId ?? null,
-      node_label: e.nodeLabel ?? null,
-      evidence: e.evidence ?? null,
-      created_at: e.timestamp,
-    }));
+  return memRows.slice(0, 100);
 }
 
 app.get(

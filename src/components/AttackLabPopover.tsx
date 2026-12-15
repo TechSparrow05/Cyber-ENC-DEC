@@ -21,26 +21,31 @@ interface AttackLabPopoverProps {
 
 const ATTACK_TRIGGERS: {
   id: AttackVectorType;
+  testId: string;
   label: string;
   desc: string;
 }[] = [
   {
     id: 'SQLI',
+    testId: 'attack-sqli',
     label: '1. SQL Injection',
     desc: 'Fires UNION SELECT payload -> 403 ISOLATED',
   },
   {
     id: 'XSS',
+    testId: 'attack-xss',
     label: '2. XSS Script Injection',
     desc: 'Fires <script> payload -> 403 ISOLATED',
   },
   {
     id: 'RATE_BURST',
+    testId: 'attack-burst',
     label: '3. Rate Burst Flood',
     desc: 'Fires rapid request flood -> +70 / +100 rate limit',
   },
   {
     id: 'REVOKED_JWT',
+    testId: 'attack-jwt',
     label: '4. Revoked JWT Replay',
     desc: 'Replays revoked Bearer token -> 401 REVOKED',
   },
@@ -127,6 +132,7 @@ export function AttackLabPopover({
           <button
             key={item.id}
             type="button"
+            data-testid={item.testId}
             disabled={running !== null}
             onClick={() => void handleRun(item.id)}
             className="flex w-full cursor-pointer items-center justify-between rounded-lg border border-hairline bg-obsidian px-3 py-2 text-left transition-colors hover:border-crimsonAlert/45 disabled:opacity-60"
@@ -176,6 +182,7 @@ export function AttackLabPopover({
         </span>
         <button
           type="button"
+          data-testid="release-quarantine"
           onClick={() => void handleReset()}
           className="cursor-pointer rounded-md border border-emeraldSignal/40 bg-emeraldSignal/10 px-3 py-1.5 font-mono text-[11px] font-medium text-emeraldSignal transition-colors hover:bg-emeraldSignal/20"
         >

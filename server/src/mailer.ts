@@ -1,16 +1,125 @@
+import nodemailer from 'nodemailer';
 import { Resend } from 'resend';
 import type { TelemetryEvent } from './securityGuard.js';
 
-const RESEND_API_KEY = process.env.RESEND_API_KEY?.trim() || '';
-const MAIL_FROM =
-  process.env.MAIL_FROM?.trim() || 'security@cyber-enc-dec.io';
-const ADMIN_ALERT_EMAIL =
-  process.env.ADMIN_ALERT_EMAIL?.trim() || 'soc-alerts@cyber-enc-dec.io';
+export type DeliveryMode = 'SMTP' | 'RESEND' | 'SIMULATED_CONSOLE';
 
-const resend = RESEND_API_KEY ? new Resend(RESEND_API_KEY) : null;
+const SMTP_HOST = process.env.SMTP_HOST?.trim() || 'smtp.gmail.com';
+const SMTP_PORT = Number(process.env.SMTP_PORT || 465);
+const SMTP_SECURE = process.env.SMTP_SECURE
+  ? process.env.SMTP_SECURE.trim().toLowerCase() === 'true'
+  : SMTP_PORT === 465;
+const SMTP_USER = process.env.SMTP_USER?.trim() || '';
+const SMTP_PASS = process.env.SMTP_PASS?.trim() || '';
+
+const RESEND_API_KEY = process.env.RESEND_API_KEY?.trim() || '';
+const RAW_MAIL_FROM = process.env.MAIL_FROM?.trim() || '';
+const MAIL_FROM =
+  SMTP_USER && SMTP_PASS
+    ? RAW_MAIL_FROM && !RAW_MAIL_FROM.endsWith('@resend.dev')
+      ? RAW_MAIL_FROM
+      : `[CYBER ENC-DEC] <${SMTP_USER}>`
+    : RAW_MAIL_FROM || 'security@cyber-enc-dec.io';
+const ADMIN_ALERT_EMAIL =
+  process.env.ADMIN_ALERT_EMAIL?.trim() ||
+  SMTP_USER ||
+  'soc-alerts@cyber-enc-dec.io';
+
+const smtpTransporter =
+  SMTP_USER && SMTP_PASS
+    ? nodemailer.createTransport({
+        host: SMTP_HOST,
+        port: SMTP_PORT,
+        secure: SMTP_SECURE,
+        auth: {
+          user: SMTP_USER,
+          pass: SMTP_PASS,
+        },
+      })
+    : null;
+
+const resend = !smtpTransporter && RESEND_API_KEY ? new Resend(RESEND_API_KEY) : null;
 
 let lastThreatEmailAt = 0;
 const THREAT_EMAIL_COOLDOWN_MS = 60_000;
+
+export function getMailerMode(): DeliveryMode {
+  if (smtpTransporter) return 'SMTP';
+  if (resend) return 'RESEND';
+  return 'SIMULATED_CONSOLE';
+}
+
+export async function verifyMailerConnection(): Promise<{
+  mode: DeliveryMode;
+  ok: boolean;
+  error?: string;
+}> {
+  const mode = getMailerMode();
+  if (mode === 'SMTP' && smtpTransporter) {
+    try {
+      await smtpTransporter.verify();
+      return { mode, ok: true };
+    } catch (err) {
+      return {
+        mode,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+  return { mode, ok: mode !== 'SIMULATED_CONSOLE' };
+}
+
+async function dispatchEmail(params: {
+  to: string;
+  subject: string;
+  text: string;
+  html?: string;
+  consoleTag: string;
+}): Promise<{ deliveryMode: DeliveryMode }> {
+  if (smtpTransporter) {
+    try {
+      await smtpTransporter.sendMail({
+        from: MAIL_FROM,
+        to: params.to,
+        subject: params.subject,
+        text: params.text,
+        html: params.html,
+      });
+      console.log(`[Mailer:SMTP] Sent -> ${params.to} | ${params.subject}`);
+      return { deliveryMode: 'SMTP' };
+    } catch (err) {
+      console.warn(
+        `[Mailer:SMTP] Failed sending to ${params.to}:`,
+        err instanceof Error ? err.message : err
+      );
+      return { deliveryMode: 'SIMULATED_CONSOLE' };
+    }
+  }
+
+  if (resend) {
+    try {
+      const { error } = await resend.emails.send({
+        from: MAIL_FROM,
+        to: params.to,
+        subject: params.subject,
+        text: params.text,
+        html: params.html,
+      });
+      if (error) {
+        console.warn('[Mailer:Resend] API rejected email:', error.message);
+        return { deliveryMode: 'SIMULATED_CONSOLE' };
+      }
+      return { deliveryMode: 'RESEND' };
+    } catch (err) {
+      console.warn('[Mailer:Resend] Failed to send email:', err);
+      return { deliveryMode: 'SIMULATED_CONSOLE' };
+    }
+  }
+
+  console.log(`[Mailer:ConsoleFallback] ${params.consoleTag} -> ${params.to}`);
+  return { deliveryMode: 'SIMULATED_CONSOLE' };
+}
 
 export async function sendAuditReceipt(
   workEmail: string,
@@ -27,21 +136,12 @@ export async function sendAuditReceipt(
     'Expect an encrypted scheduling brief within 2 hours.',
   ].join('\n');
 
-  if (!resend) {
-    console.log(`[Mailer:ConsoleFallback] Audit receipt -> ${workEmail} | ${referenceId}`);
-    return;
-  }
-
-  try {
-    await resend.emails.send({
-      from: MAIL_FROM,
-      to: workEmail,
-      subject,
-      text,
-    });
-  } catch (err) {
-    console.warn('[Mailer] Failed to send audit receipt:', err);
-  }
+  await dispatchEmail({
+    to: workEmail,
+    subject,
+    text,
+    consoleTag: `Audit receipt | ${referenceId}`,
+  });
 }
 
 export async function sendAdminAuditNotification(record: {
@@ -63,23 +163,12 @@ export async function sendAdminAuditNotification(record: {
     `Architecture Notes: ${record.notes || 'None provided'}`,
   ].join('\n');
 
-  if (!resend) {
-    console.log(
-      `[Mailer:ConsoleFallback] SOC Admin intake -> ${ADMIN_ALERT_EMAIL} | ${record.referenceId} (${record.org})`
-    );
-    return;
-  }
-
-  try {
-    await resend.emails.send({
-      from: MAIL_FROM,
-      to: ADMIN_ALERT_EMAIL,
-      subject,
-      text,
-    });
-  } catch (err) {
-    console.warn('[Mailer] Failed to send SOC Admin audit notification:', err);
-  }
+  await dispatchEmail({
+    to: ADMIN_ALERT_EMAIL,
+    subject,
+    text,
+    consoleTag: `SOC Admin intake | ${record.referenceId} (${record.org})`,
+  });
 }
 
 export async function sendThreatAlert(event: TelemetryEvent): Promise<void> {
@@ -100,23 +189,12 @@ export async function sendThreatAlert(event: TelemetryEvent): Promise<void> {
     `Detail: ${event.detail}`,
   ].join('\n');
 
-  if (!resend) {
-    console.log(
-      `[Mailer:ConsoleFallback] Threat alert -> ${ADMIN_ALERT_EMAIL} | ${event.vector} (${event.ip})`
-    );
-    return;
-  }
-
-  try {
-    await resend.emails.send({
-      from: MAIL_FROM,
-      to: ADMIN_ALERT_EMAIL,
-      subject,
-      text,
-    });
-  } catch (err) {
-    console.warn('[Mailer] Failed to send threat alert:', err);
-  }
+  await dispatchEmail({
+    to: ADMIN_ALERT_EMAIL,
+    subject,
+    text,
+    consoleTag: `Threat alert | ${event.vector} (${event.ip})`,
+  });
 }
 
 export async function sendSecurityLogReport(params: {
@@ -131,7 +209,7 @@ export async function sendSecurityLogReport(params: {
     detail: string;
     riskScore: number;
   }>;
-}): Promise<{ deliveryMode: 'RESEND' | 'SIMULATED_CONSOLE' }> {
+}): Promise<{ deliveryMode: DeliveryMode }> {
   const isolatedCount = params.events.filter(
     (e) => e.level === 'ISOLATED'
   ).length;
@@ -182,24 +260,11 @@ export async function sendSecurityLogReport(params: {
     </div>
   `;
 
-  if (!resend) {
-    console.log(
-      `[Mailer:ConsoleFallback] Security Log Report -> ${params.email} (${params.events.length} events)`
-    );
-    return { deliveryMode: 'SIMULATED_CONSOLE' };
-  }
-
-  try {
-    await resend.emails.send({
-      from: MAIL_FROM,
-      to: params.email,
-      subject,
-      text: plainLines.join('\n'),
-      html,
-    });
-    return { deliveryMode: 'RESEND' };
-  } catch (err) {
-    console.warn('[Mailer] Failed to send security log report:', err);
-    return { deliveryMode: 'SIMULATED_CONSOLE' };
-  }
+  return dispatchEmail({
+    to: params.email,
+    subject,
+    text: plainLines.join('\n'),
+    html,
+    consoleTag: `Security Log Report (${params.events.length} events)`,
+  });
 }

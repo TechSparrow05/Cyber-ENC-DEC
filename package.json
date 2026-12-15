@@ -6,12 +6,15 @@
   "scripts": {
     "dev": "vite",
     "dev:server": "npm --prefix server run dev",
-    "dev:all": "concurrently \"npm run dev:server\" \"npm run dev\"",
+    "dev:all": "concurrently \"npm run dev:server\" \"node scripts/wait-for-gateway.mjs && npm run dev\"",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
     "agent:init": "tsx agent/src/index.ts init",
-    "agent:build-exe": "npm --prefix agent run build:exe"
+    "agent:build-exe": "npm --prefix agent run build:exe",
+    "test:e2e": "playwright test",
+    "test:e2e:ui": "playwright test --ui",
+    "test:attack-audit": "playwright test e2e/attack-audit.spec.ts"
   },
   "dependencies": {
     "@react-three/drei": "^10.7.9",
@@ -30,6 +33,7 @@
     "three": "^0.187.0"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.0",
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",

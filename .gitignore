@@ -29,3 +29,7 @@ server/dist
 *.njsproj
 *.sln
 *.sw?
+.vercel
+.env*
+test-results
+playwright-report

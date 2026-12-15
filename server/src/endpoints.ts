@@ -92,6 +92,44 @@ function isSensitiveFileName(fileName: string): boolean {
   );
 }
 
+const PREVIEW_MIME_MAP: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.flac': 'audio/flac',
+  '.aac': 'audio/aac',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/plain; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.ts': 'text/plain; charset=utf-8',
+  '.tsx': 'text/plain; charset=utf-8',
+  '.js': 'text/plain; charset=utf-8',
+  '.jsx': 'text/plain; charset=utf-8',
+  '.css': 'text/plain; charset=utf-8',
+  '.html': 'text/plain; charset=utf-8',
+  '.xml': 'text/plain; charset=utf-8',
+  '.csv': 'text/plain; charset=utf-8',
+  '.log': 'text/plain; charset=utf-8',
+  '.yml': 'text/plain; charset=utf-8',
+  '.yaml': 'text/plain; charset=utf-8',
+  '.sql': 'text/plain; charset=utf-8',
+  '.py': 'text/plain; charset=utf-8',
+  '.sh': 'text/plain; charset=utf-8',
+  '.ps1': 'text/plain; charset=utf-8',
+};
+
 function getExeReleaseMetadata(): {
   available: boolean;
   filename: string;
@@ -457,6 +495,90 @@ export function createEndpointsRouter(): Router {
 
       broadcastSseEvent('fim_file_removed', { nodeId, fileId });
       res.json({ removed: true, fileId });
+    }
+  );
+
+  router.get(
+    '/soc/nodes/:nodeId/files/:fileId/preview',
+    socAuth,
+    async (req: Request, res: Response) => {
+      const nodeId = String(req.params.nodeId || '');
+      const fileId = String(req.params.fileId || '');
+
+      let node: EndpointNodeRecord | undefined = memoryNodes.get(nodeId);
+      let file: EndpointFileRecord | undefined = (
+        memoryFiles.get(nodeId) || []
+      ).find((f) => f.id === fileId);
+
+      if (supabaseAdmin && (!node || !file)) {
+        try {
+          if (!node) {
+            const { data } = await supabaseAdmin
+              .from('endpoint_nodes')
+              .select('*')
+              .eq('id', nodeId)
+              .maybeSingle();
+            if (data) node = data as EndpointNodeRecord;
+          }
+          if (!file) {
+            const { data } = await supabaseAdmin
+              .from('endpoint_files')
+              .select('*')
+              .eq('id', fileId)
+              .eq('node_id', nodeId)
+              .maybeSingle();
+            if (data) file = data as EndpointFileRecord;
+          }
+        } catch {
+          // Ignore
+        }
+      }
+
+      if (!node || !file || !node.watched_path) {
+        res.status(404).json({ error: 'Endpoint file record not found.' });
+        return;
+      }
+
+      if (
+        file.integrity_status === 'SENSITIVE_EXPOSED' ||
+        isSensitiveFileName(file.file_name)
+      ) {
+        res.status(403).json({
+          error:
+            'Preview blocked: sensitive credential/key files are protected by zero-knowledge policy.',
+        });
+        return;
+      }
+
+      const rootDir = path.resolve(node.watched_path);
+      const fullPath = path.resolve(rootDir, file.relative_path);
+      if (
+        fullPath !== rootDir &&
+        !fullPath.startsWith(`${rootDir}${path.sep}`)
+      ) {
+        res.status(403).json({ error: 'Path traversal blocked.' });
+        return;
+      }
+
+      if (!fs.existsSync(fullPath)) {
+        res.status(404).json({
+          error:
+            'File is not accessible on gateway local disk (remote endpoint metadata-only mode).',
+        });
+        return;
+      }
+
+      const ext = path.extname(file.file_name).toLowerCase();
+      const mime = PREVIEW_MIME_MAP[ext];
+      if (!mime) {
+        res.status(415).json({
+          error: `Preview not supported for "${ext || 'binary'}" files. Only text, image, audio, and video files are viewable.`,
+        });
+        return;
+      }
+
+      res.setHeader('Content-Type', mime);
+      res.sendFile(fullPath);
     }
   );
 

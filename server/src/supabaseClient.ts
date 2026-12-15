@@ -104,8 +104,17 @@ export async function persistTelemetryEvent(
       evidence: event.evidence ?? null,
       created_at: event.timestamp,
     });
-    return !error;
-  } catch {
+    if (error) {
+      console.warn(
+        `[Supabase] security_events insert failed (${error.message}); using in-memory fallback.`
+      );
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn(
+      `[Supabase] security_events insert error: ${err instanceof Error ? err.message : String(err)}`
+    );
     return false;
   }
 }

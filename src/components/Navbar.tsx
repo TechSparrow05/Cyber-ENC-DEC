@@ -101,6 +101,7 @@ export function Navbar({
         <div className="flex shrink-0 items-center gap-3">
           <button
             id="threat-toggle-btn"
+            data-testid="attack-lab-toggle"
             type="button"
             onClick={onToggleAttackLab}
             className={`hidden cursor-pointer items-center gap-2 rounded-full border px-3 py-1.5 font-mono text-[11px] font-medium transition-all sm:inline-flex ${

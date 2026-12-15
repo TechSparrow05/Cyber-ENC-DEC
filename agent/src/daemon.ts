@@ -15,9 +15,20 @@ export interface AgentConfig {
 const STATE_DIR = path.join(os.homedir(), '.cyber-enc-dec');
 const CONFIG_PATH = path.join(STATE_DIR, 'agent.json');
 const PID_PATH = path.join(STATE_DIR, 'agent.pid');
+const LOG_PATH = path.join(STATE_DIR, 'agent.log');
 
 function ensureStateDir() {
   fs.mkdirSync(STATE_DIR, { recursive: true });
+}
+
+export function appendAgentLog(tag: string, message: string): void {
+  try {
+    ensureStateDir();
+    const line = `[${new Date().toISOString()}] [${tag}] ${message}\n`;
+    fs.appendFileSync(LOG_PATH, line, 'utf8');
+  } catch {
+    // Never crash worker on log write failure
+  }
 }
 
 export function saveAgentConfig(cfg: AgentConfig): void {

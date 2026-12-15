@@ -9,6 +9,7 @@ import ora from 'ora';
 import si from 'systeminformation';
 import { AttackFinder } from './attackFinder';
 import {
+  appendAgentLog,
   clearPidFile,
   getDaemonStatus,
   loadAgentConfig,
@@ -197,6 +198,20 @@ async function startLiveWatcherAndMonitor(params: {
     ignored: /(^|[\\/])(node_modules|\.git|dist|\.next)([\\/]|$)/,
     ignoreInitial: true,
     persistent: true,
+    awaitWriteFinish: {
+      stabilityThreshold: 150,
+      pollInterval: 50,
+    },
+  });
+
+  watcher.on('ready', () => {
+    appendAgentLog('WATCHER', `Watching ${targetDir}`);
+  });
+  watcher.on('error', (err) => {
+    appendAgentLog(
+      'ERROR',
+      `Watcher error: ${err instanceof Error ? err.message : String(err)}`
+    );
   });
 
   let stopMonitor: () => void = () => {};
@@ -248,6 +263,9 @@ async function startLiveWatcherAndMonitor(params: {
       return;
     }
 
+    // Immediate filename / burst / extension evaluation (5s dedupe inside AttackFinder)
+    attackFinder.evaluateFileEvent({ eventType, relativePath: relPath });
+
     const existing = debounceTimers.get(fullPath);
     if (existing) clearTimeout(existing);
 
@@ -261,12 +279,14 @@ async function startLiveWatcherAndMonitor(params: {
         baselineHashes.set(item.relativePath, item.sha256);
       }
 
-      attackFinder.evaluateFileEvent({
-        eventType,
-        relativePath: item.relativePath,
-        sha256: item.sha256,
-        baselineSha256: baseSha,
-      });
+      if (baseSha && baseSha !== item.sha256) {
+        attackFinder.evaluateFileEvent({
+          eventType,
+          relativePath: item.relativePath,
+          sha256: item.sha256,
+          baselineSha256: baseSha,
+        });
+      }
 
       try {
         const res = await fetch(`${serverUrl}/api/agent/fim`, {
@@ -279,20 +299,27 @@ async function startLiveWatcherAndMonitor(params: {
         });
 
         if (res.status === 401) {
+          appendAgentLog('AUTH', 'Node token revoked (HTTP 401 on /api/agent/fim)');
           await revokeAndExit();
         }
-        if (res.ok && !silent) {
+        if (!res.ok) {
+          appendAgentLog('ERROR', `POST /api/agent/fim HTTP ${res.status}`);
+        } else if (!silent) {
           logAudit(
             'FIM',
             `Synced ${item.relativePath} (${item.sha256.slice(0, 12)}...)`
           );
         }
-      } catch {
+      } catch (err) {
+        appendAgentLog(
+          'ERROR',
+          `POST /api/agent/fim failed: ${err instanceof Error ? err.message : String(err)}`
+        );
         if (!silent) {
           logAudit('ALERT', `Failed to sync ${item.relativePath}`);
         }
       }
-    }, 500);
+    }, 300);
 
     debounceTimers.set(fullPath, timer);
   };
@@ -305,9 +332,14 @@ async function startLiveWatcherAndMonitor(params: {
 async function runWorkerMode() {
   const cfg = loadAgentConfig();
   if (!cfg) {
+    appendAgentLog('ERROR', 'Worker exited: missing ~/.cyber-enc-dec/agent.json');
     process.exit(1);
   }
   writePidFile(process.pid);
+  appendAgentLog(
+    'WORKER',
+    `Started PID=${process.pid} node=${cfg.nodeId} watch=${cfg.watchedPath}`
+  );
 
   const baselineFiles: FimFileEntry[] = [];
   await scanDirectory(cfg.watchedPath, cfg.watchedPath, baselineFiles);
